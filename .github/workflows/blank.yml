@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>8‑Ball Pool (Canvas)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;display:grid;place-items:center}
+    canvas{background:#0b5a2a;border:18px solid #5b3a1e;border-radius:18px;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+    .hud{position:fixed;left:12px;top:10px;color:#eaeaea;font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial;user-select:none;max-width:min(560px,calc(100vw - 24px))}
+    .hud b{color:#fff}
+    .pill{display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.12);margin-right:6px}
+  </style>
+</head>
+<body>
+<canvas id="c" width="1000" height="550"></canvas>
+<div class="hud" id="hud"></div>
+
+<script>
+(() => {
+  // =========================
+  // Vector helpers
+  // =========================
+  const V = (x=0,y=0)=>({x,y});
+  const add=(a,b)=>V(a.x+b.x,a.y+b.y);
+  const sub=(a,b)=>V(a.x-b.x,a.y-b.y);
+  const mul=(a,s)=>V(a.x*s,a.y*s);
+  const dot=(a,b)=>a.x*b.x+a.y*b.y;
+  const len=(a)=>Math.hypot(a.x,a.y);
+  const norm=(a)=>{const l=len(a)||1;return V(a.x/l,a.y/l);}
+  const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x));
+
+  // =========================
+  // Canvas & table constants
+  // =========================
+  const canvas=document.getElementById("c");
+  const ctx=canvas.getContext("2d");
+  const hud=document.getElementById("hud");
+  const W=canvas.width,H=canvas.height;
+
+  const rail=18;
+  const inner={x:rail,y:rail,w:W-rail*2,h:H-rail*2};
+
+  const pocketR=26;
+  const pockets=[
+    V(inner.x, inner.y),
+    V(inner.x+inner.w/2, inner.y),
+    V(inner.x+inner.w, inner.y),
+    V(inner.x, inner.y+inner.h),
+    V(inner.x+inner.w/2, inner.y+inner.h),
+    V(inner.x+inner.w, inner.y+inner.h),
+  ];
+
+  // Physics
+  const BALL_R=12;
+  const RESTITUTION=0.985;
+  const FRICTION=0.992;
+  const STOP_EPS=0.05;
+  const MAX_SHOT=22;
+
+  // =========================
+  // Rules config (house-friendly, BCA-ish)
+  // =========================
+  const RULES = {
+    call8Pocket: true,              // choose pocket 1–6 for 8 ball
+    openTableAfterBreak: true,      // break does NOT assign suits
+    foulBallInHandAnywhere: true,   // ball-in-hand anywhere
+    illegalBreakIsFoul: true,       // illegal break gives ball-in-hand
+  };
+
+  // =========================
+  // Ball class
+  // =========================
+  let nextId=1;
+  class Ball{
+    constructor(x,y,color,number){
+      this.id=nextId++;
+      this.pos=V(x,y);
+      this.vel=V(0,0);
+      this.r=BALL_R;
+      this.color=color;
+      this.number=number;           // 0 cue, 8 eight, 1-15 objects
+      this.inPocket=false;
+      this.isCue=(number===0);
+    }
+    speed(){return len(this.vel);}
+    type(){
+      if(this.number===0) return "cue";
+      if(this.number===8) return "eight";
+      if(this.number>=1 && this.number<=7) return "solid";
+      if(this.number>=9 && this.number<=15) return "stripe";
+      return "other";
+    }
+    draw(){
+      if(this.inPocket) return;
+
+      // ball
+      ctx.beginPath();
+      ctx.fillStyle=this.color;
+      ctx.arc(this.pos.x,this.pos.y,this.r,0,Math.PI*2);
+      ctx.fill();
+
+      // shine
+      ctx.beginPath();
+      ctx.fillStyle="rgba(255,255,255,0.22)";
+      ctx.arc(this.pos.x-this.r*0.35,this.pos.y-this.r*0.35,this.r*0.45,0,Math.PI*2);
+      ctx.fill();
+
+      // outline
+      ctx.lineWidth=2;
+      ctx.strokeStyle="rgba(0,0,0,0.25)";
+      ctx.stroke();
+
+      // number circle (not on cue)
+      if(this.number!==0){
+        ctx.beginPath();
+        ctx.fillStyle="rgba(255,255,255,0.92)";
+        ctx.arc(this.pos.x,this.pos.y,this.r*0.55,0,Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle="#111";
+        ctx.font="bold 10px system-ui,-apple-system,Segoe UI,Arial";
+        ctx.textAlign="center";
+        ctx.textBaseline="middle";
+        ctx.fillText(String(this.number),this.pos.x,this.pos.y+0.5);
+      }
+    }
+  }
+
+  // =========================
+  // Game state
+  // =========================
+  const state = {
+    balls: [],
+    cue: null,
+    players: [
+      {name:"Player 1", suit:null}, // suit: "solids"|"stripes"
+      {name:"Player 2", suit:null},
+    ],
+    turn: 0,
+    phase: "break",     // "break" | "open" | "play" | "gameover"
+    message: "Break! Click-drag from the cue ball to shoot.",
+    winner: null,
+
+    // ball-in-hand placement
+    ballInHand: false,
+
+    // 8-ball call pocket (index 0..5)
+    calledPocket: null,
+
+    // shot tracking (resets each shot)
+    shotActive: false,
+    shot: null,
+  };
+
+  function resetShotTracker(){
+    state.shot = {
+      firstContact: null,           // ball object
+      pocketed: [],                 // balls pocketed this shot
+      railHitBallIds: new Set(),    // unique balls that hit a rail
+      scratch: false,               // cue pocketed
+      startedAsBreak: (state.phase==="break"),
+    };
+  }
+
+  function allStopped(){
+    return state.balls.every(b => b.inPocket || b.speed()===0);
+  }
+
+  function countRemaining(suit){
+    // suit is "solids" or "stripes"
+    const want = (suit==="solids") ? "solid" : "stripe";
+    let n=0;
+    for(const b of state.balls){
+      if(!b.inPocket && b.type()===want) n++;
+    }
+    return n;
+  }
+
+  function playerObj(i){ return state.players[i]; }
+  function currentPlayer(){ return playerObj(state.turn); }
+  function otherPlayer(){ return playerObj(1-state.turn); }
+
+  function suitLabel(suit){
+    if(!suit) return "—";
+    return suit==="solids" ? "Solids (1–7)" : "Stripes (9–15)";
+  }
+
+  function setMessage(msg){ state.message = msg; }
+
+  // =========================
+  // Build rack
+  // =========================
+  function buildGame(){
+    state.balls.length=0;
+    nextId=1;
+
+    // Cue ball start (left)
+    const cueStart=V(inner.x+inner.w*0.23, inner.y+inner.h*0.5);
+    const cue=new Ball(cueStart.x,cueStart.y,"#f4f4f4",0);
+    state.cue=cue;
+    state.balls.push(cue);
+
+    // Colours for balls 1-15 (simple)
+    const colourMap = {
+      1:"#f4c542", 2:"#2f7ed8", 3:"#d8453e", 4:"#7c4bd8", 5:"#f08a24", 6:"#2bb673", 7:"#8b2f2f",
+      8:"#111111",
+      9:"#f4c542", 10:"#2f7ed8", 11:"#d8453e", 12:"#7c4bd8", 13:"#f08a24", 14:"#2bb673", 15:"#8b2f2f",
+    };
+
+    // Rack position (right)
+    const rackX = inner.x + inner.w*0.72;
+    const rackY = inner.y + inner.h*0.5;
+    const gap = BALL_R*2 + 0.6;
+
+    // Simple ball order: put 8 in the centre of triangle (row 3 col 2 in 0-based triangle)
+    // We'll fill positions row-by-row and swap the centre to be 8.
+    const numbers=[];
+    for(let n=1;n<=15;n++) numbers.push(n);
+
+    // Create rack positions list
+    const pos=[];
+    for(let row=0;row<5;row++){
+      for(let col=0;col<=row;col++){
+        const x = rackX + row * (gap * 0.87);
+        const y = rackY + (col - row/2) * gap;
+        pos.push({row,col,x,y});
+      }
+    }
+
+    // Find centre position (8-ball in centre)
+    const centreIndex = pos.findIndex(p => p.row===2 && p.col===1);
+    // Put 8 there
+    numbers.splice(numbers.indexOf(8),1);
+    const placed = new Array(15).fill(null);
+    placed[centreIndex]=8;
+
+    // Put one solid + one stripe in corners (common rack requirement in standard rules)
+    // bottom corners are last row: row 4 col 0 and row 4 col 4
+    const cornerA = pos.findIndex(p=>p.row===4 && p.col===0);
+    const cornerB = pos.findIndex(p=>p.row===4 && p.col===4);
+    const firstSolid = numbers.find(n=>n>=1 && n<=7);
+    const firstStripe = numbers.find(n=>n>=9 && n<=15);
+    placed[cornerA]=firstSolid; numbers.splice(numbers.indexOf(firstSolid),1);
+    placed[cornerB]=firstStripe; numbers.splice(numbers.indexOf(firstStripe),1);
+
+    // Fill the rest randomly-ish (just sequential from remaining list)
+    let k=0;
+    for(let i=0;i<15;i++){
+      if(placed[i]==null){
+        placed[i]=numbers[k++];
+      }
+    }
+
+    // Build balls
+    for(let i=0;i<15;i++){
+      const n=placed[i];
+      state.balls.push(new Ball(pos[i].x,pos[i].y, colourMap[n], n));
+    }
+
+    // Reset game rules state
+    state.players[0].suit=null;
+    state.players[1].suit=null;
+    state.turn=0;
+    state.phase="break";
+    state.winner=null;
+    state.ballInHand=false;
+    state.calledPocket=null;
+    setMessage("Break! Click-drag from the cue ball to shoot.");
+    resetShotTracker();
+    state.shotActive=false;
+  }
+
+  // =========================
+  // Collisions
+  // =========================
+  function resolveBallCollision(a,b){
+    if(a.inPocket || b.inPocket) return;
+
+    const d = sub(b.pos,a.pos);
+    const dist = len(d);
+    const minDist = a.r+b.r;
+
+    if(dist===0 || dist>=minDist) return;
+
+    // overlap correction
+    const n = mul(d, 1/(dist||1));
+    const overlap = (minDist - dist);
+    const corr = mul(n, overlap/2);
+    a.pos = sub(a.pos, corr);
+    b.pos = add(b.pos, corr);
+
+    // record first contact with cue ball
+    if(state.shotActive && !state.shot.firstContact){
+      if(a.isCue && !b.isCue) state.shot.firstContact = b;
+      else if(b.isCue && !a.isCue) state.shot.firstContact = a;
+    }
+
+    // elastic impulse (equal mass)
+    const rel = sub(a.vel,b.vel);
+    const sepSpeed = dot(rel,n);
+    if(sepSpeed < 0) return; // already separating
+
+    const impulse = mul(n, sepSpeed);
+    a.vel = sub(a.vel, impulse);
+    b.vel = add(b.vel, impulse);
+
+    a.vel = mul(a.vel, RESTITUTION);
+    b.vel = mul(b.vel, RESTITUTION);
+  }
+
+  // =========================
+  // Update physics + pocketing + rails
+  // =========================
+  function updateBall(b){
+    if(b.inPocket) return;
+
+    // move
+    b.pos.x += b.vel.x;
+    b.pos.y += b.vel.y;
+
+    // friction
+    b.vel.x *= FRICTION;
+    b.vel.y *= FRICTION;
+
+    if(b.speed() < STOP_EPS) b.vel = V(0,0);
+
+    // rails
+    const left=inner.x+b.r, right=inner.x+inner.w-b.r;
+    const top=inner.y+b.r, bottom=inner.y+inner.h-b.r;
+
+    let railHit=false;
+
+    if(b.pos.x < left){ b.pos.x=left; b.vel.x=-b.vel.x*RESTITUTION; railHit=true; }
+    if(b.pos.x > right){ b.pos.x=right; b.vel.x=-b.vel.x*RESTITUTION; railHit=true; }
+    if(b.pos.y < top){ b.pos.y=top; b.vel.y=-b.vel.y*RESTITUTION; railHit=true; }
+    if(b.pos.y > bottom){ b.pos.y=bottom; b.vel.y=-b.vel.y*RESTITUTION; railHit=true; }
+
+    if(state.shotActive && railHit){
+      state.shot.railHitBallIds.add(b.id);
+    }
+
+    // pockets
+    for(let i=0;i<pockets.length;i++){
+      const p=pockets[i];
+      if(len(sub(b.pos,p)) < pocketR-2){
+        b.inPocket=true;
+        b.vel=V(0,0);
+
+        if(state.shotActive){
+          state.shot.pocketed.push(b);
+          if(b.isCue) state.shot.scratch = true;
+        }
+        break;
+      }
+    }
+  }
+
+  // =========================
+  // Drawing
+  // =========================
+  function drawTable(){
+    ctx.clearRect(0,0,W,H);
+
+    // felt
+    ctx.fillStyle="#0b5a2a";
+    ctx.fillRect(inner.x,inner.y,inner.w,inner.h);
+
+    // subtle stripes
+    ctx.globalAlpha=0.08;
+    ctx.strokeStyle="#fff";
+    for(let x=inner.x; x<inner.x+inner.w; x+=18){
+      ctx.beginPath();
+      ctx.moveTo(x,inner.y);
+      ctx.lineTo(x,inner.y+inner.h);
+      ctx.stroke();
+    }
+    ctx.globalAlpha=1;
+
+    // pockets + labels 1-6
+    for(let i=0;i<pockets.length;i++){
+      const p=pockets[i];
+      ctx.beginPath();
+      ctx.fillStyle="#0a0a0a";
+      ctx.arc(p.x,p.y,pocketR,0,Math.PI*2);
+      ctx.fill();
+
+      // number label
+      ctx.fillStyle="rgba(255,255,255,0.55)";
+      ctx.font="bold 13px system-ui,-apple-system,Segoe UI,Arial";
+      ctx.textAlign="center";
+      ctx.textBaseline="middle";
+      ctx.fillText(String(i+1), p.x, p.y);
+    }
+
+    // head string (visual)
+    ctx.strokeStyle="rgba(255,255,255,0.18)";
+    ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(inner.x+inner.w*0.30, inner.y);
+    ctx.lineTo(inner.x+inner.w*0.30, inner.y+inner.h);
+    ctx.stroke();
+
+    // called pocket highlight
+    if(state.calledPocket!=null){
+      const p=pockets[state.calledPocket];
+      ctx.beginPath();
+      ctx.strokeStyle="rgba(255,255,0,0.85)";
+      ctx.lineWidth=4;
+      ctx.arc(p.x,p.y,pocketR+6,0,Math.PI*2);
+      ctx.stroke();
+    }
+  }
+
+  function drawAim(){
+    if(!aiming) return;
+
+    const pull=sub(aimStart, aimNow);
+    const power=clamp(len(pull)/9,0,MAX_SHOT);
+    const dir=norm(pull);
+
+    ctx.save();
+    ctx.lineWidth=4;
+    ctx.lineCap="round";
+
+    // cue stick
+    ctx.strokeStyle="#caa36a";
+    ctx.beginPath();
+    ctx.moveTo(state.cue.pos.x - dir.x*8, state.cue.pos.y - dir.y*8);
+    ctx.lineTo(state.cue.pos.x - dir.x*(40+power*6), state.cue.pos.y - dir.y*(40+power*6));
+    ctx.stroke();
+
+    // aim line
+    ctx.setLineDash([8,8]);
+    ctx.strokeStyle="rgba(255,255,255,0.7)";
+    ctx.beginPath();
+    ctx.moveTo(state.cue.pos.x, state.cue.pos.y);
+    ctx.lineTo(state.cue.pos.x + dir.x*(70+power*15), state.cue.pos.y + dir.y*(70+power*15));
+    ctx.stroke();
+    ctx.restore();
+
+    // power bar
+    ctx.fillStyle="rgba(0,0,0,0.4)";
+    ctx.fillRect(inner.x+10, inner.y+inner.h+10, inner.w-20, 10);
+    ctx.fillStyle="rgba(255,255,255,0.8)";
+    ctx.fillRect(inner.x+10, inner.y+inner.h+10, (inner.w-20)*(power/MAX_SHOT), 10);
+  }
+
+  function updateHud(){
+    const p=currentPlayer();
+    const o=otherPlayer();
+
+    const pSuit = suitLabel(p.suit);
+    const oSuit = suitLabel(o.suit);
+
+    const pRemain = p.suit ? countRemaining(p.suit) : "—";
+    const oRemain = o.suit ? countRemaining(o.suit) : "—";
+
+    const cleared = p.suit ? (countRemaining(p.suit)===0) : false;
+    const eightLeft = state.balls.find(b=>b.number===8 && !b.inPocket);
+
+    let extra="";
+    if(state.phase==="gameover"){
+      extra = `<div style="margin-top:6px"><span class="pill"><b>Winner:</b> ${state.winner}</span> <span class="pill">Press <b>R</b> to restart</span></div>`;
+    } else {
+      if(state.ballInHand && allStopped()){
+        extra = `<div style="margin-top:6px"><span class="pill"><b>Ball in hand:</b> click to place cue ball</span></div>`;
+      } else if(cleared && eightLeft && RULES.call8Pocket){
+        extra = `<div style="margin-top:6px"><span class="pill"><b>On the 8!</b> Call pocket: press <b>1–6</b></span></div>`;
+      }
+    }
+
+    hud.innerHTML = `
+      <div><span class="pill"><b>Turn:</b> ${p.name}</span>
+           <span class="pill"><b>${p.name}:</b> ${pSuit}</span>
+           <span class="pill"><b>Balls left:</b> ${pRemain}</span>
+      </div>
+      <div style="margin-top:4px"><span class="pill"><b>${o.name}:</b> ${oSuit}</span>
+           <span class="pill"><b>Balls left:</b> ${oRemain}</span>
+      </div>
+      <div style="margin-top:8px">${state.message}</div>
+      ${extra}
+      <div style="margin-top:8px;opacity:.85">
+        <span class="pill">Aim: click-drag from cue</span>
+        <span class="pill">Restart: <b>R</b></span>
+      </div>
+    `;
+  }
+
+  // =========================
+  // Rule evaluation at end of shot
+  // =========================
+  function endShotEvaluate(){
+    const shot = state.shot;
+    const shooter = currentPlayer();
+    const opponent = otherPlayer();
+
+    const pocketed = shot.pocketed.filter(b=>!b.isCue);
+    const eightPocketed = pocketed.some(b=>b.number===8);
+    const pocketedSolids = pocketed.filter(b=>b.type()==="solid");
+    const pocketedStripes = pocketed.filter(b=>b.type()==="stripe");
+
+    // Helper: foul -> ball in hand, switch turn (usually)
+    const foul = (msg, loseGame=false) => {
+      if(loseGame){
+        state.phase="gameover";
+        state.winner = opponent.name;
+        setMessage(msg + `  ${opponent.name} wins.`);
+        return;
+      }
+      state.ballInHand = true;
+      setMessage("Foul: " + msg + "  " + opponent.name + hasBallInHandText());
+      switchTurn();
+    };
+
+    const hasBallInHandText = ()=> RULES.foulBallInHandAnywhere ? " has ball‑in‑hand." : " has ball‑in‑hand.";
+
+    // Determine if any object ball was hit at all
+    if(!shot.firstContact){
+      // no contact foul (common under standard rulesets; treated as foul/ball-in-hand)
+      foul("No contact (cue ball hit nothing).");
+      return;
+    }
+
+    // Phase progression
+    if(state.phase==="break"){
+      // Legal break: pocket a ball OR 4 balls to rails
+      const legal = (pocketed.length>0) || (shot.railHitBallIds.size>=4);
+      if(!legal && RULES.illegalBreakIsFoul){
+        foul("Illegal break (no ball pocketed and fewer than 4 balls hit a rail).");
+        state.phase = RULES.openTableAfterBreak ? "open" : "play";
+        return;
+      }
+      // Scratch on break -> foul, table open
+      if(shot.scratch){
+        foul("Scratch on the break.");
+        state.phase = "open";
+        return;
+      }
+
+      // Continue if you pocketed something; but table stays open if configured
+      state.phase = RULES.openTableAfterBreak ? "open" : "play";
+
+      if(pocketed.length>0){
+        setMessage("Nice break! Table is open. Keep shooting.");
+        // keep turn
+      } else {
+        setMessage("No ball down. Turn passes.");
+        switchTurn();
+      }
+      return;
+    }
+
+    // If table open, assign suits on first LEGAL shot that pockets a solid/stripe
+    if(state.phase==="open"){
+      // Foul checks still apply while open (scratch etc.)
+      if(shot.scratch){
+        foul("Scratch.");
+        return;
+      }
+
+      // Must hit a rail or pocket after contact (we check by pocketed OR any rail hit)
+      if(pocketed.length===0 && shot.railHitBallIds.size===0){
+        foul("No rail hit and no ball pocketed.");
+        return;
+      }
+
+      // If 8-ball pocketed while table open -> loss (early 8)
+      if(eightPocketed){
+        foul("8‑ball pocketed early.", true);
+        return;
+      }
+
+      // Assign suit if any solids/stripes pocketed
+      let chosen = null;
+      if(pocketedSolids.length>0 || pocketedStripes.length>0){
+        // if both types fell, choose the first non-8 pocketed ball's type
+        const first = pocketed.find(b=>b.number!==8);
+        if(first){
+          chosen = (first.type()==="solid") ? "solids" : "stripes";
+        }
+        if(chosen){
+          shooter.suit = chosen;
+          opponent.suit = (chosen==="solids") ? "stripes" : "solids";
+          state.phase = "play";
+          setMessage(`${shooter.name} is ${suitLabel(shooter.suit)}. Keep shooting!`);
+          // keep turn because you potted (and it was legal)
+          return;
+        }
+      }
+
+      // No suit assigned (no solids/stripes potted)
+      if(pocketed.length>0){
+        setMessage("Ball down but table stays open. Keep shooting.");
+      } else {
+        setMessage("Open table: no ball down. Turn passes.");
+        switchTurn();
+      }
+      return;
+    }
+
+    // =========================
+    // Normal play (suits assigned)
+    // =========================
+    if(state.phase==="play"){
+      // Quick references
+      const suit = shooter.suit; // "solids" or "stripes"
+      const wantType = (suit==="solids") ? "solid" : "stripe";
+
+      const cleared = (countRemaining(suit)===0);
+
+      // Scratch on same shot as 8 -> loss (common standard/house)
+      if(eightPocketed && shot.scratch){
+        foul("Pocketed the 8‑ball and scratched.", true);
+        return;
+      }
+
+      // Standard scratch
+      if(shot.scratch){
+        foul("Scratch.");
+        return;
+      }
+
+      // Must hit correct first contact
+      const firstType = shot.firstContact.type();
+
+      if(!cleared){
+        // Not on the 8 yet: must hit your group first (or if first contact is 8 -> foul)
+        if(firstType !== wantType){
+          // hitting 8 first or opponent first
+          foul("Wrong first contact (must hit your own group first).");
+          return;
+        }
+      } else {
+        // On the 8: must hit 8 first
+        if(firstType !== "eight"){
+          foul("You’re on the 8‑ball: must hit the 8 first.");
+          return;
+        }
+        // If calling pockets, enforce correct pocket
+        if(RULES.call8Pocket){
+          if(state.calledPocket==null){
+            foul("You must call a pocket for the 8‑ball (press 1–6).");
+            return;
+          }
+        }
+      }
+
+      // Must hit a rail or pocket after contact
+      if(pocketed.length===0 && shot.railHitBallIds.size===0){
+        foul("No rail hit and no ball pocketed.");
+        return;
+      }
+
+      // Early 8 (before clearing) = loss
+      if(eightPocketed && !cleared){
+        foul("8‑ball pocketed early.", true);
+        return;
+      }
+
+      // If 8 pocketed correctly and cleared -> win, but also must be in called pocket if enabled
+      if(eightPocketed && cleared){
+        if(RULES.call8Pocket){
+          // Determine which pocket captured it: we can't read that directly now because ball is "inPocket"
+          // So we approximate by checking last position was within which pocket. We stored only pocketed balls,
+          // but not pocket index; so we compute nearest pocket for 8 at time of pocketing using current position.
+          const eightBall = shot.pocketed.find(b=>b.number===8);
+          // eightBall.pos is still near pocket; find nearest
+          let best=-1, bestD=1e9;
+          for(let i=0;i<pockets.length;i++){
+            const d=len(sub(eightBall.pos,pockets[i]));
+            if(d<bestD){bestD=d;best=i;}
+          }
+          if(best !== state.calledPocket){
+            foul("8‑ball went in the wrong pocket.", true);
+            return;
+          }
+        }
+        state.phase="gameover";
+        state.winner = shooter.name;
+        setMessage(`${shooter.name} legally pockets the 8‑ball. ${shooter.name} wins!`);
+        return;
+      }
+
+      // Determine whether shooter continues
+      const pocketedOwn = pocketed.filter(b=>b.type()===wantType).length;
+
+      // If you potted at least one of your balls, continue; else turn passes
+      if(pocketedOwn>0){
+        setMessage("Good shot! You potted your ball(s) — keep shooting.");
+      } else {
+        setMessage("No of your balls potted — turn passes.");
+        switchTurn();
+      }
+
+      // If shooter has just cleared their group, prompt for 8 pocket call
+      if(countRemaining(suit)===0){
+        if(RULES.call8Pocket){
+          setMessage("You’re on the 8‑ball! Call a pocket (press 1–6) then shoot.");
+        } else {
+          setMessage("You’re on the 8‑ball! Shoot to win.");
+        }
+      }
+      return;
+    }
+  }
+
+  function switchTurn(){
+    state.turn = 1 - state.turn;
+    state.calledPocket = null; // new player must call their own 8 later
+  }
+
+  // =========================
+  // Input: aiming + ball-in-hand + pocket call
+  // =========================
+  let aiming=false;
+  let aimStart=V(0,0);
+  let aimNow=V(0,0);
+
+  function mousePos(e){
+    const r=canvas.getBoundingClientRect();
+    return V(
+      (e.clientX-r.left)*(canvas.width/r.width),
+      (e.clientY-r.top)*(canvas.height/r.height)
+    );
+  }
+
+  function insidePlayable(p){
+    return (
+      p.x >= inner.x + BALL_R &&
+      p.x <= inner.x + inner.w - BALL_R &&
+      p.y >= inner.y + BALL_R &&
+      p.y <= inner.y + inner.h - BALL_R
+    );
+  }
+
+  canvas.addEventListener("mousedown",(e)=>{
+    if(state.phase==="gameover") return;
+    if(!allStopped()) return;
+
+    const m=mousePos(e);
+
+    // Ball-in-hand placement
+    if(state.ballInHand){
+      if(insidePlayable(m)){
+        // prevent placing on top of another ball
+        let ok=true;
+        for(const b of state.balls){
+          if(b.inPocket || b.isCue) continue;
+          if(len(sub(m,b.pos)) < (BALL_R*2+2)){ ok=false; break; }
+        }
+        if(ok){
+          state.cue.pos = V(m.x,m.y);
+          state.cue.vel = V(0,0);
+          state.ballInHand = false;
+          setMessage("Ball placed. Take your shot.");
+        } else {
+          setMessage("Can’t place cue ball on top of another ball.");
+        }
+      }
+      return;
+    }
+
+    // Start aiming if click near cue
+    if(!state.cue.inPocket && len(sub(m,state.cue.pos)) <= state.cue.r*1.4){
+      aiming=true;
+      aimStart=V(state.cue.pos.x,state.cue.pos.y);
+      aimNow=m;
+    }
+  });
+
+  canvas.addEventListener("mousemove",(e)=>{
+    if(!aiming) return;
+    aimNow=mousePos(e);
+  });
+
+  window.addEventListener("mouseup",()=>{
+    if(!aiming) return;
+    aiming=false;
+
+    if(state.phase==="gameover") return;
+    if(!allStopped()) return;
+    if(state.ballInHand) return;
+
+    // Start shot
+    const pull=sub(aimStart, aimNow);
+    const power=clamp(len(pull)/9,0,MAX_SHOT);
+    const dir=norm(pull);
+
+    // reset called pocket if not on 8 yet
+    const shooter=currentPlayer();
+    const cleared = shooter.suit ? (countRemaining(shooter.suit)===0) : false;
+    if(!cleared) state.calledPocket=null;
+
+    // Shot tracker
+    resetShotTracker();
+    state.shotActive=true;
+
+    state.cue.vel = add(state.cue.vel, mul(dir,power));
+  });
+
+  window.addEventListener("keydown",(e)=>{
+    if(e.key==="r" || e.key==="R"){
+      buildGame();
+    }
+    // Call pocket 1-6 (only meaningful when on 8)
+    const n = Number(e.key);
+    if(n>=1 && n<=6){
+      state.calledPocket = n-1;
+      if(state.phase!=="gameover"){
+        setMessage(`Called pocket ${n} for the 8‑ball (if you’re on it).`);
+      }
+    }
+  });
+
+  // =========================
+  // Main loop
+  // =========================
+  function tick(){
+    // Update physics
+    for(const b of state.balls) updateBall(b);
+
+    // Collisions
+    for(let i=0;i<state.balls.length;i++){
+      for(let j=i+1;j<state.balls.length;j++){
+        resolveBallCollision(state.balls[i], state.balls[j]);
+      }
+    }
+
+    // Detect shot start/end
+    if(state.shotActive){
+      // end when all stop
+      if(allStopped()){
+        state.shotActive=false;
+
+        // if cue fell in pocket, respawn ONLY when ball-in-hand placement happens
+        // (we keep cue.inPocket true but allow placement)
+        if(state.shot.scratch){
+          state.cue.inPocket=true;
+          state.ballInHand = true;
+          // move cue somewhere harmless visually
+          state.cue.pos = V(inner.x+inner.w*0.12, inner.y+inner.h*0.5);
+          state.cue.vel = V(0,0);
+          state.cue.inPocket=false; // treat as "to be placed"
+        }
+
+        // Evaluate rules
+        endShotEvaluate();
+      }
+    }
+
+    // Draw
+    drawTable();
+    for(const b of state.balls) b.draw();
+    drawAim();
+    updateHud();
+
+    requestAnimationFrame(tick);
+  }
+
+  // Start
+  buildGame();
+  tick();
+})();
+</script>
+</body>
+</html>
